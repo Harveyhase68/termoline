@@ -1,54 +1,124 @@
 # TermOLine
 
-Kleines serielles Terminal für Windows (Rust + egui), mit automatischem Wiederverbinden.
+A lightweight serial terminal for Windows, built with Rust and egui, featuring automatic reconnection.
 
 ```powershell
 cargo build --release
 ```
 
-Ergebnis: `target\release\termoline.exe` (eine einzelne Datei). Optional mit Port starten: `termoline.exe COM7`.
+Output: `target\release\termoline.exe` (a single executable file).
 
-## Bedienung
+Optionally, specify a serial port on startup:
 
-| Aktion | Taste / Ort |
+```powershell
+termoline.exe COM7
+```
+
+## Usage
+
+| Action | Key / Location |
 |---|---|
-| Suchen / zu Uhrzeit springen | `Ctrl+F` oder `Ctrl+G` |
-| Nächster / voriger Treffer | `F3` / `Shift+F3` |
-| Ans Ende (wieder mitlaufen) / an den Anfang | `Ctrl+End` / `Ctrl+Home` |
-| Blättern | `PageUp` / `PageDown` |
-| Markierung kopieren (ohne Markierung: sendet Ctrl+C) | `Ctrl+C` |
-| Zwischenablage senden | rechte Maustaste oder `Ctrl+V` |
-| Sendefeld abschicken | `Ctrl+Enter` |
-| Schriftgröße | `Ctrl` + Mausrad |
-| Seitwärts scrollen | `Shift` + Mausrad |
+| Search / Jump to timestamp | `Ctrl+F` or `Ctrl+G` |
+| Next / Previous match | `F3` / `Shift+F3` |
+| Jump to end (resume live scrolling) / beginning | `Ctrl+End` / `Ctrl+Home` |
+| Scroll | `PageUp` / `PageDown` |
+| Copy selection (without a selection: sends Ctrl+C) | `Ctrl+C` |
+| Send clipboard contents | Right mouse button or `Ctrl+V` |
+| Submit input field | `Ctrl+Enter` |
+| Change font size | `Ctrl` + Mouse Wheel |
+| Horizontal scrolling | `Shift` + Mouse Wheel |
 
-Tippen geht an das Gerät, wenn das Terminal-Fenster den blauen Rahmen hat.
+Typing is sent to the connected device when the terminal window has the blue focus border.
 
-## Wiederverbinden
+## Automatic Reconnection
 
-- USB-Adapter: Abziehen wird sofort erkannt.
-- Bluetooth SPP: Windows meldet oft keinen Fehler, wenn das Gerät verschwindet. Deshalb wird der Port
-  neu geöffnet, wenn länger als „reopen if silent for“ nichts kommt (bei Bluetooth 15 s, 0 = aus).
-  Der Wert muss größer sein als die längste normale Sendepause deines Geräts.
+- **USB adapters:** Disconnecting the device is detected immediately.
+- **Bluetooth SPP:** Windows often does not report an error when a device disappears. To handle this, the serial port is reopened if no data is received for longer than the configured **"reopen if silent for"** interval. The default for Bluetooth is 15 seconds; setting it to `0` disables this feature.
 
-## Dateien
+  The timeout should be longer than the longest normal pause between transmissions from your device.
 
-- Automatisches Log: `Dokumente\TermOLine\logs` (`.txt` mit Zeitstempel und `.bin` mit den Rohdaten),
-  wird laufend geschrieben.
-- Einstellungen je COM-Port und letzte Verbindungen: `%APPDATA%\TermOLine\settings.json`.
+## Files
 
-## Nicht enthalten
+- **Automatic logs:** `Documents\TermOLine\logs` (`.txt` files with timestamps and `.bin` files containing raw data). Logs are continuously written.
+- **Settings:** `%APPDATA%\TermOLine\settings.json` (per-COM-port settings and recent connections).
 
-TCP/IP, Makros, XMODEM/ZMODEM und VT100-Bildschirmsteuerung (ANSI-Farben werden angezeigt,
-Cursor-Positionierung nicht).
+## Not Supported
+
+TCP/IP, macros, XMODEM/ZMODEM, and VT100 screen control.
+
+ANSI colors are supported, but cursor positioning is not.
 
 ## Tests
+
+Run the test suite:
 
 ```powershell
 cargo test
 ```
 
-Test mit Hardware (sendet nichts, das Gerät muss selbst regelmäßig senden):
+Hardware test (does not transmit anything; the connected device must periodically send data):
+
+```powershell
+$env:TERMOLINE_PORT='COM7'; cargo test reopens -- --ignored --nocapture
+```# TermOLine
+
+A lightweight serial terminal for Windows, built with Rust and egui, featuring automatic reconnection.
+
+```powershell
+cargo build --release
+```
+
+Output: `target\release\termoline.exe` (a single executable file).
+
+Optionally, specify a serial port on startup:
+
+```powershell
+termoline.exe COM7
+```
+
+## Usage
+
+| Action | Key / Location |
+|---|---|
+| Search / Jump to timestamp | `Ctrl+F` or `Ctrl+G` |
+| Next / Previous match | `F3` / `Shift+F3` |
+| Jump to end (resume live scrolling) / beginning | `Ctrl+End` / `Ctrl+Home` |
+| Scroll | `PageUp` / `PageDown` |
+| Copy selection (without a selection: sends Ctrl+C) | `Ctrl+C` |
+| Send clipboard contents | Right mouse button or `Ctrl+V` |
+| Submit input field | `Ctrl+Enter` |
+| Change font size | `Ctrl` + Mouse Wheel |
+| Horizontal scrolling | `Shift` + Mouse Wheel |
+
+Typing is sent to the connected device when the terminal window has the blue focus border.
+
+## Automatic Reconnection
+
+- **USB adapters:** Disconnecting the device is detected immediately.
+- **Bluetooth SPP:** Windows often does not report an error when a device disappears. To handle this, the serial port is reopened if no data is received for longer than the configured **"reopen if silent for"** interval. The default for Bluetooth is 15 seconds; setting it to `0` disables this feature.
+
+  The timeout should be longer than the longest normal pause between transmissions from your device.
+
+## Files
+
+- **Automatic logs:** `Documents\TermOLine\logs` (`.txt` files with timestamps and `.bin` files containing raw data). Logs are continuously written.
+- **Settings:** `%APPDATA%\TermOLine\settings.json` (per-COM-port settings and recent connections).
+
+## Not Supported
+
+TCP/IP, macros, XMODEM/ZMODEM, and VT100 screen control.
+
+ANSI colors are supported, but cursor positioning is not.
+
+## Tests
+
+Run the test suite:
+
+```powershell
+cargo test
+```
+
+Hardware test (does not transmit anything; the connected device must periodically send data):
 
 ```powershell
 $env:TERMOLINE_PORT='COM7'; cargo test reopens -- --ignored --nocapture
