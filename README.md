@@ -2,6 +2,8 @@
 
 A lightweight serial terminal for Windows, built with Rust and egui, featuring automatic reconnection.
 
+![Scoriet - Schema-to-Stack Studio](images/TermOLine.jpeg)
+
 ```powershell
 cargo build --release
 ```

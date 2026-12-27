@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target/
 
+# Installer output
+/dist/
+
 # Rust generated files
 **/*.rs.bk
 *.pdb
