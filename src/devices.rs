@@ -68,8 +68,11 @@ fn port_number(name: &str) -> u32 {
 }
 
 pub fn list() -> Vec<Device> {
+    #[cfg(windows)]
     let mut devices = win::list();
-    // Ports that Windows knows but that have no device node (virtual port drivers).
+    #[cfg(not(windows))]
+    let mut devices: Vec<Device> = Vec::new();
+    // Ports that the OS knows but that have no Windows device node (virtual port drivers / POSIX).
     for p in serialport::available_ports().unwrap_or_default() {
         if !devices.iter().any(|d| d.port.eq_ignore_ascii_case(&p.port_name)) {
             devices.push(Device { port: p.port_name, ..Device::default() });
@@ -79,6 +82,7 @@ pub fn list() -> Vec<Device> {
     devices
 }
 
+#[cfg(windows)]
 mod win {
     use super::{Device, bluetooth_address};
     use std::ptr::{null, null_mut};
