@@ -152,6 +152,11 @@ pub struct Settings {
     pub auto_log: bool,
     pub keep_awake: bool,
     pub send_history: Vec<(bool, String)>,
+    pub language: crate::i18n::Language,
+    pub sidebar_open: bool,
+    pub triggers_enabled: bool,
+    pub macros: Vec<crate::macros::MacroDef>,
+    pub triggers: Vec<crate::triggers::TriggerRule>,
 }
 
 impl Default for Settings {
@@ -167,6 +172,11 @@ impl Default for Settings {
             auto_log: true,
             keep_awake: true,
             send_history: Vec::new(),
+            language: crate::i18n::Language::De,
+            sidebar_open: true,
+            triggers_enabled: true,
+            macros: Vec::new(),
+            triggers: vec![crate::triggers::TriggerRule::ping_pong_example(false)],
         }
     }
 }

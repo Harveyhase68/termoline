@@ -32,3 +32,8 @@ Desktop.ini
 *.tmp
 *.bak
 *.temp
+
+# Local helper scripts
+c.bat
+r.bat
+s.bat
