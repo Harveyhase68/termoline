@@ -364,8 +364,8 @@ impl TerminalSession {
             }
         }
 
-        // Evaluate text triggers on newly completed lines and the live open line.
-        if got_rx && triggers_enabled && !rules.is_empty() && self.link.is_some() {
+        let has_active_triggers = triggers_enabled && rules.iter().any(|r| r.enabled);
+        if got_rx && has_active_triggers && self.link.is_some() {
             let complete = self.session.complete_lines();
             while self.trigger_next_line < complete {
                 let line = &self.session.lines[self.trigger_next_line];
@@ -387,7 +387,6 @@ impl TerminalSession {
                 self.trigger_next_line += 1;
                 self.trigger_open_line_fired.clear();
             }
-            // Also check an unterminated trailing RX line (e.g. "PING" without CR/LF).
             if self.trigger_next_line < self.session.lines.len() {
                 let line = &self.session.lines[self.trigger_next_line];
                 if line.kind == Kind::Rx {
@@ -406,11 +405,11 @@ impl TerminalSession {
                     }
                 }
             }
-        } else if !triggers_enabled {
+        } else if !has_active_triggers {
             self.trigger_next_line = self.session.complete_lines();
+            self.trigger_open_line_fired.clear();
         }
 
-        // Dispatch due scheduled trigger responses.
         if !self.scheduled_sends.is_empty() {
             let mut remaining = Vec::new();
             let pending = std::mem::take(&mut self.scheduled_sends);
@@ -421,7 +420,7 @@ impl TerminalSession {
                         *trigger_hits.entry(item.trigger_id).or_insert(0) += 1;
                         self.session.event(
                             Local::now(),
-                            format!("Trigger '{}' fired", item.trigger_name),
+                            format!("Trigger '{}' → {}", item.trigger_name, item.summary),
                         );
                     }
                 } else {

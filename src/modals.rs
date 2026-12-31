@@ -30,6 +30,7 @@ pub struct ModalState {
     pub selected_trigger_idx: usize,
     pub rename_session_id: Option<u64>,
     pub rename_buffer: String,
+    pub confirm_close_session: Option<u64>,
 }
 
 fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, all: &[T], label: impl Fn(T) -> String) {
@@ -202,6 +203,14 @@ pub fn port_settings_window(
     *open = keep_open;
 }
 
+/// Snapshot of the currently active session passed into modal windows.
+pub struct ActiveSessionInfo<'a> {
+    pub label: &'a str,
+    pub port: &'a str,
+    pub connected: bool,
+    pub running_macro: Option<(&'a str, String)>,
+}
+
 /// Actions returned by the Macro Manager modal to the main App.
 pub enum MacroModalAction {
     StartRecording,
@@ -217,9 +226,7 @@ pub fn macro_window(
     modals: &mut ModalState,
     settings: &mut Settings,
     recorder: &Option<MacroRecorder>,
-    active_session_label: &str,
-    active_is_connected: bool,
-    active_macro_running: Option<(&str, String)>,
+    active: &ActiveSessionInfo<'_>,
     p: &Palette,
 ) -> Option<MacroModalAction> {
     if !modals.show_macros {
@@ -236,7 +243,6 @@ pub fn macro_window(
         .default_size([740.0, 470.0])
         .min_size([560.0, 360.0])
         .show(ctx, |ui| {
-            // Top Recorder & Active Session Strip
             egui::Frame::new()
                 .fill(p.subtle)
                 .stroke(Stroke::new(1.0, p.border_subtle))
@@ -248,7 +254,7 @@ pub fn macro_window(
                             RichText::new(format!(
                                 "{}: {}",
                                 tr(lang, "Aktive Session", "Active session"),
-                                active_session_label
+                                active.label
                             ))
                             .strong(),
                         );
@@ -284,7 +290,7 @@ pub fn macro_window(
                                 .color(p.text_muted),
                             );
                         }
-                        if let Some((name, progress)) = active_macro_running {
+                        if let Some((name, progress)) = &active.running_macro {
                             ui.separator();
                             ui.colored_label(p.accent_text, format!("▶ {name} ({progress})"));
                             if theme::danger_button(ui, p, tr(lang, "■ Stopp", "■ Stop")).clicked() {
@@ -297,19 +303,17 @@ pub fn macro_window(
             ui.add_space(8.0);
 
             ui.columns(2, |cols| {
-                // Left column: Saved macros list
                 cols[0].vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.strong(tr(lang, "Gespeicherte Makros", "Saved macros"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(tr(lang, "+ Neu", "+ New")).clicked() {
-                                let mut m = MacroDef::default();
-                                m.name = format!(
+                                let name = format!(
                                     "{} {}",
                                     tr(lang, "Makro", "Macro"),
                                     settings.macros.len() + 1
                                 );
-                                settings.macros.push(m);
+                                settings.macros.push(MacroDef { name, ..Default::default() });
                                 modals.selected_macro_idx = settings.macros.len() - 1;
                             }
                         });
@@ -331,11 +335,10 @@ pub fn macro_window(
                                 );
                             }
                             let mut delete_idx = None;
-                            for i in 0..settings.macros.len() {
+                            for (i, mac) in settings.macros.iter().enumerate() {
                                 let selected = modals.selected_macro_idx == i;
-                                let name = settings.macros[i].name.clone();
-                                let count = settings.macros[i].steps.len();
-                                let repeat = settings.macros[i].repeat_count;
+                                let count = mac.steps.len();
+                                let repeat = mac.repeat_count;
 
                                 egui::Frame::new()
                                     .fill(if selected { p.accent_soft } else { p.subtle })
@@ -347,8 +350,7 @@ pub fn macro_window(
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            let resp = ui.selectable_label(selected, RichText::new(&name).strong());
-                                            if resp.clicked() {
+                                            if ui.selectable_label(selected, RichText::new(&mac.name).strong()).clicked() {
                                                 modals.selected_macro_idx = i;
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -361,12 +363,12 @@ pub fn macro_window(
                                                 }
                                                 let play_btn = ui
                                                     .add_enabled(
-                                                        active_is_connected && count > 0,
+                                                        active.connected && count > 0,
                                                         egui::Button::new("▶").small(),
                                                     )
                                                     .on_hover_text(tr(lang, "Auf aktiver Session abspielen", "Play on active session"));
                                                 if play_btn.clicked() {
-                                                    action = Some(MacroModalAction::PlayOnActive(settings.macros[i].clone()));
+                                                    action = Some(MacroModalAction::PlayOnActive(mac.clone()));
                                                 }
                                             });
                                         });
@@ -414,7 +416,7 @@ pub fn macro_window(
                                 theme::pill(ui, tr(lang, "∞ Endlos", "∞ Loop"), p.accent_soft, p.accent_text);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let can_play = active_is_connected && !mac.steps.is_empty();
+                                let can_play = active.connected && !mac.steps.is_empty();
                                 if ui
                                     .add_enabled(
                                         can_play,
@@ -520,29 +522,36 @@ pub fn macro_window(
     action
 }
 
+/// Actions returned by the Trigger Manager modal.
+pub enum TriggerModalAction {
+    TestRule(TriggerRule),
+}
+
 /// Auto-Trigger management modal (e.g. receive "PING" -> reply "PONG").
 pub fn trigger_window(
     ctx: &egui::Context,
     modals: &mut ModalState,
     settings: &mut Settings,
     trigger_hits: &mut HashMap<String, u64>,
+    available_ports: &[String],
+    active: &ActiveSessionInfo<'_>,
     p: &Palette,
-) {
+) -> Option<TriggerModalAction> {
     if !modals.show_triggers {
-        return;
+        return None;
     }
     let lang = settings.language;
     let de = lang == Language::De;
     let mut keep_open = modals.show_triggers;
+    let mut action = None;
 
     egui::Window::new(format!("⚡ {}", tr(lang, "Auto-Trigger", "Auto-Triggers")))
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
-        .default_size([760.0, 480.0])
-        .min_size([580.0, 360.0])
+        .default_size([780.0, 500.0])
+        .min_size([600.0, 380.0])
         .show(ctx, |ui| {
-            // Top master toggle bar
             egui::Frame::new()
                 .fill(p.subtle)
                 .stroke(Stroke::new(1.0, p.border_subtle))
@@ -556,9 +565,8 @@ pub fn trigger_window(
                         );
                         ui.separator();
                         if theme::accent_button(ui, p, tr(lang, "+ Neuer Trigger", "+ New Trigger")).clicked() {
-                            let mut rule = TriggerRule::default();
-                            rule.name = format!("Trigger {}", settings.triggers.len() + 1);
-                            settings.triggers.push(rule);
+                            let name = format!("Trigger {}", settings.triggers.len() + 1);
+                            settings.triggers.push(TriggerRule { name, ..Default::default() });
                             modals.selected_trigger_idx = settings.triggers.len() - 1;
                         }
                         if ui.button(tr(lang, "+ PING → PONG Beispiel", "+ PING → PONG Example")).clicked() {
@@ -576,13 +584,12 @@ pub fn trigger_window(
             ui.add_space(8.0);
 
             ui.columns(2, |cols| {
-                // Left: trigger list
                 cols[0].vertical(|ui| {
                     ui.strong(tr(lang, "Definierte Trigger", "Configured triggers"));
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt("trigger_list_scroll")
-                        .max_height(340.0)
+                        .max_height(355.0)
                         .show(ui, |ui| {
                             if settings.triggers.is_empty() {
                                 ui.add_space(20.0);
@@ -658,7 +665,6 @@ pub fn trigger_window(
                         });
                 });
 
-                // Right: selected trigger editor
                 cols[1].vertical(|ui| {
                     if let Some(rule) = settings.triggers.get_mut(modals.selected_trigger_idx) {
                         egui::Grid::new("trigger_edit_grid")
@@ -674,11 +680,28 @@ pub fn trigger_window(
                                 ui.end_row();
 
                                 ui.label(tr(lang, "Port-Filter", "Port filter"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut rule.port_filter)
-                                        .hint_text(tr(lang, "Leer = alle Ports (z.B. COM7)", "Empty = all ports (e.g. COM7)"))
-                                        .desired_width(f32::INFINITY),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut rule.port_filter)
+                                            .hint_text(tr(lang, "Leer = alle Ports", "Empty = all ports"))
+                                            .desired_width(135.0),
+                                    );
+                                    ui.menu_button("▾", |ui| {
+                                        if ui.button(tr(lang, "Alle Ports", "All ports")).clicked() {
+                                            rule.port_filter.clear();
+                                            ui.close();
+                                        }
+                                        if !available_ports.is_empty() {
+                                            ui.separator();
+                                            for port in available_ports {
+                                                if ui.button(port).clicked() {
+                                                    rule.port_filter = port.clone();
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
                                 ui.end_row();
 
                                 ui.label(tr(lang, "Erkennung", "Match mode"));
@@ -743,8 +766,8 @@ pub fn trigger_window(
                                 ui.add(egui::DragValue::new(&mut rule.cooldown_ms).range(0..=60_000).suffix(" ms"))
                                     .on_hover_text(tr(
                                         lang,
-                                        "Mindestabstand zwischen zwei Auslösungen auf derselben Session (verhindert Endlosschleifen).",
-                                        "Minimum gap between firings on the same session (prevents feedback loops).",
+                                        "Mindestabstand zwischen zwei Auslösungen auf derselben Session.",
+                                        "Minimum gap between firings on the same session.",
                                     ));
                                 ui.end_row();
                             });
@@ -774,6 +797,35 @@ pub fn trigger_window(
                                 ui.colored_label(p.danger, format!("Antwort: {e}"));
                             }
                         }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if !active.port.is_empty() {
+                                if !settings.triggers_enabled || !rule.enabled {
+                                    ui.colored_label(p.warning, RichText::new(format!("⚠ {}", tr(lang, "Deaktiviert", "Disabled"))).small());
+                                } else if rule.pattern.is_empty() || rule.response.is_empty() {
+                                    ui.colored_label(p.warning, RichText::new(format!("⚠ {}", tr(lang, "Muster oder Antwort leer", "Pattern or reply empty"))).small());
+                                } else if rule.applies_to_port(active.port) {
+                                    ui.colored_label(p.success, RichText::new(format!("✔ {} {}", tr(lang, "Aktiv für", "Active for"), active.port)).small());
+                                } else {
+                                    ui.colored_label(p.warning, RichText::new(format!("⚠ {} {}", tr(lang, "Filter passt nicht zu", "Filter excludes"), active.port)).small());
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_test = active.connected && !rule.response.is_empty();
+                                if ui
+                                    .add_enabled(can_test, egui::Button::new(tr(lang, "▶ Antwort testen", "▶ Test reply")).small())
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Sendet die konfigurierte Antwort testweise an die aktive Session",
+                                        "Sends the configured reply once to the active session",
+                                    ))
+                                    .clicked()
+                                {
+                                    action = Some(TriggerModalAction::TestRule(rule.clone()));
+                                }
+                            });
+                        });
                     } else {
                         ui.add_space(24.0);
                         ui.colored_label(
@@ -786,6 +838,7 @@ pub fn trigger_window(
         });
 
     modals.show_triggers = keep_open;
+    action
 }
 
 /// Global app preferences modal (appearance, language, font, logging, power).
@@ -824,7 +877,7 @@ pub fn settings_window(
 
                     ui.label(tr(lang, "Farbschema", "Theme"));
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(settings.dark, tr(lang, "☾ Dunkel (Slate)", "☾ Dark (Slate)")).clicked() {
+                        if ui.selectable_label(settings.dark, tr(lang, "🌙 Dunkel (Slate)", "🌙 Dark (Slate)")).clicked() {
                             settings.dark = true;
                             theme::apply(ctx, true);
                         }
@@ -975,6 +1028,62 @@ pub fn help_window(ctx: &egui::Context, open: &mut bool, lang: Language, p: &Pal
             );
         });
     *open = keep_open;
+}
+
+/// Confirmation dialog when closing a tab that has an open connection.
+/// Returns `Some(session_id)` once the user confirms closing.
+pub fn confirm_close_window(
+    ctx: &egui::Context,
+    modals: &mut ModalState,
+    ws: &Workspace,
+    lang: Language,
+    p: &Palette,
+) -> Option<u64> {
+    let sid = modals.confirm_close_session?;
+    let title = ws.session(sid).map(|s| s.display_title()).unwrap_or_else(|| format!("Session {sid}"));
+    let mut keep_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+
+    egui::Window::new(format!("⚠ {}", tr(lang, "Verbindung schließen?", "Close Connection?")))
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.label(match lang {
+                Language::De => format!("Möchtest du die offene Verbindung „{title}“ schließen und den Tab entfernen?"),
+                Language::En => format!("Do you want to close the open connection \"{title}\"?"),
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::danger_button(
+                        ui,
+                        p,
+                        tr(lang, "Verbindung schließen", "Close connection"),
+                    )
+                    .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if ui.button(tr(lang, "Abbrechen", "Cancel")).clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        });
+
+    if confirmed {
+        modals.confirm_close_session = None;
+        Some(sid)
+    } else if cancelled || !keep_open {
+        modals.confirm_close_session = None;
+        None
+    } else {
+        None
+    }
 }
 
 /// Small inline rename dialog for a session tab.

@@ -57,6 +57,7 @@ impl Device {
 }
 
 /// "BTHENUM\{..}\7&..&0&5C013B72BA36_C00000000" -> "5C013B72BA36"
+#[cfg(any(windows, test))]
 fn bluetooth_address(instance_id: &str) -> Option<&str> {
     let tail = instance_id.rsplit('&').next()?;
     let addr = tail.split('_').next()?;

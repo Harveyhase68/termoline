@@ -7,7 +7,7 @@ use crate::hex;
 use crate::i18n::{Language, tr};
 use crate::link::{Command, State};
 use crate::macros::{MacroDef, MacroRecorder, MacroStep};
-use crate::modals::{self, BAUD_RATES, MacroModalAction, ModalState};
+use crate::modals::{self, ActiveSessionInfo, BAUD_RATES, MacroModalAction, ModalState, TriggerModalAction};
 use crate::search::Search;
 use crate::session::{Kind, Line, Session};
 use crate::settings::{LineEnding, PortSettings, Settings, TimeFormat};
@@ -48,6 +48,18 @@ pub struct App {
     theme_applied_dark: Option<bool>,
     ports_section_open: bool,
     macros_section_open: bool,
+}
+
+enum TabAction {
+    Select(usize),
+    Close(u64),
+    NewTab,
+    SplitRight(u64),
+    MoveToPane(u64, usize),
+    ToggleConnect(u64),
+    Rename(u64),
+    PortSettings(u64),
+    Clear(u64),
 }
 
 fn terminal_id(session_id: u64) -> Id {
@@ -109,12 +121,7 @@ fn kind_color(kind: Kind, dark: bool) -> Color32 {
 fn line_row(session: &Session, line: &Line, format: TimeFormat, dark: bool) -> Row {
     let mut parts = Vec::new();
     if format != TimeFormat::Off {
-        let ts_color = if dark {
-            Color32::from_rgb(100, 116, 139)
-        } else {
-            Color32::from_rgb(100, 116, 139)
-        };
-        parts.push((format!("{}  ", session.format_time(line.time, format)), ts_color));
+        parts.push((format!("{}  ", session.format_time(line.time, format)), Color32::from_rgb(100, 116, 139)));
     }
     let color = match line.color {
         Some(c) if line.kind == Kind::Rx => ansi_color(c, dark),
@@ -291,6 +298,31 @@ impl App {
         self.ws.add_session(pane_idx, chosen, cfg)
     }
 
+    /// Requests closing a session: asks for confirmation if connected, otherwise closes immediately.
+    fn request_close_session(&mut self, session_id: u64) {
+        if self.ws.session(session_id).is_some_and(|s| s.is_connected_or_connecting()) {
+            self.modals.confirm_close_session = Some(session_id);
+        } else {
+            self.force_close_session(session_id);
+        }
+    }
+
+    fn force_close_session(&mut self, session_id: u64) {
+        let port = self.default_next_port();
+        let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
+        self.ws.close_session(session_id, &port, &cfg);
+    }
+
+    fn available_port_names(&self) -> Vec<String> {
+        let mut ports: Vec<String> = self.devices.iter().map(|d| d.port.clone()).collect();
+        for s in &self.ws.sessions {
+            if !s.port.is_empty() && !ports.iter().any(|p| p.eq_ignore_ascii_case(&s.port)) {
+                ports.push(s.port.clone());
+            }
+        }
+        ports
+    }
+
     fn font(&self) -> FontId {
         let name = &self.settings.font;
         let family = if name != BUILT_IN_FONT && self.fonts.contains(name) {
@@ -443,9 +475,7 @@ impl App {
         }
         if pressed(Modifiers::CTRL, Key::W) {
             if let Some(id) = self.ws.active_session_id() {
-                let port = self.default_next_port();
-                let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
-                self.ws.close_session(id, &port, &cfg);
+                self.request_close_session(id);
             }
             return;
         }
@@ -514,11 +544,11 @@ impl App {
                 Event::Paste(text) if in_terminal => self.transmit_text_to(active_id, &text),
                 Event::Text(text) if in_terminal => out.extend(encoding.encode(&text)),
                 Event::Key { key, pressed: true, modifiers, .. } => {
-                    if modifiers.ctrl && !modifiers.alt && key == Key::A && !in_terminal {
-                        if let Some(s) = self.ws.session_mut(active_id) {
-                            let n = if s.hex_mode { s.session.rows.len() } else { s.session.lines.len() };
-                            s.view_mut().select_all(n);
-                        }
+                    if modifiers.ctrl && !modifiers.alt && key == Key::A && !in_terminal
+                        && let Some(s) = self.ws.session_mut(active_id)
+                    {
+                        let n = if s.hex_mode { s.session.rows.len() } else { s.session.lines.len() };
+                        s.view_mut().select_all(n);
                     }
                     if !in_terminal {
                         continue;
@@ -568,9 +598,7 @@ impl App {
                 }
                 if ui.button(tr(lang, "Aktive Session schließen (Ctrl+W)", "Close Active Session (Ctrl+W)")).clicked() {
                     if let Some(id) = self.ws.active_session_id() {
-                        let port = self.default_next_port();
-                        let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
-                        self.ws.close_session(id, &port, &cfg);
+                        self.request_close_session(id);
                     }
                     ui.close();
                 }
@@ -726,7 +754,7 @@ impl App {
                     }
                 });
                 ui.menu_button(tr(lang, "Farbschema", "Theme"), |ui| {
-                    if ui.selectable_label(self.settings.dark, tr(lang, "☾ Dunkel (Slate & Signal)", "☾ Dark (Slate & Signal)")).clicked() {
+                    if ui.selectable_label(self.settings.dark, tr(lang, "🌙 Dunkel (Slate & Signal)", "🌙 Dark (Slate & Signal)")).clicked() {
                         self.settings.dark = true;
                         theme::apply(&ctx, true);
                         ui.close();
@@ -818,19 +846,13 @@ impl App {
                 }
             });
 
-            // Right side of menu bar: live recording pill if recording
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(rec) = &self.recorder {
-                    if theme::danger_button(
-                        ui,
-                        p,
-                        &format!("● REC ({}) ■", rec.step_count()),
-                    )
-                    .on_hover_text(tr(lang, "Aufnahme stoppen & speichern", "Stop recording & save"))
-                    .clicked()
-                    {
-                        self.stop_recording_and_save();
-                    }
+                if let Some(rec) = &self.recorder
+                    && theme::danger_button(ui, p, &format!("● REC ({}) ■", rec.step_count()))
+                        .on_hover_text(tr(lang, "Aufnahme stoppen & speichern", "Stop recording & save"))
+                        .clicked()
+                {
+                    self.stop_recording_and_save();
                 }
             });
         });
@@ -1013,20 +1035,18 @@ impl App {
 
             ui.separator();
 
-            // Send panel, Search, Macros, Triggers, Clear
-            if theme::toggle_button(ui, p, self.send_open, tr(lang, "➤ Senden", "➤ Send")).clicked() {
+            if theme::toggle_button(ui, p, self.send_open, tr(lang, "📤 Senden", "📤 Send")).clicked() {
                 self.send_open = !self.send_open;
             }
             let search_open = self.ws.session(active_id).is_some_and(|s| s.search.open);
             if theme::toggle_button(ui, p, search_open, tr(lang, "🔍 Suche", "🔍 Find"))
                 .on_hover_text("Ctrl+F")
                 .clicked()
+                && let Some(s) = self.ws.session_mut(active_id)
             {
-                if let Some(s) = self.ws.session_mut(active_id) {
-                    s.search.open = !s.search.open;
-                    if s.search.open {
-                        s.focus_search = true;
-                    }
+                s.search.open = !s.search.open;
+                if s.search.open {
+                    s.focus_search = true;
                 }
             }
 
@@ -1064,7 +1084,6 @@ impl App {
                 s.clear_view();
             }
 
-            // Right-aligned utilities: Language, Theme, Settings
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::toggle_button(ui, p, self.modals.show_settings, "⚙")
                     .on_hover_text(tr(lang, "Einstellungen", "Settings"))
@@ -1072,7 +1091,7 @@ impl App {
                 {
                     self.modals.show_settings = !self.modals.show_settings;
                 }
-                let theme_icon = if self.settings.dark { "☀" } else { "☾" };
+                let theme_icon = if self.settings.dark { "☀" } else { "🌙" };
                 if ui
                     .button(theme_icon)
                     .on_hover_text(tr(lang, "Hell/Dunkel umschalten", "Toggle Light/Dark theme"))
@@ -1181,7 +1200,7 @@ impl App {
                                     egui::Label::new(
                                         RichText::new(s.display_title())
                                             .strong()
-                                            .color(if is_active { p.text_primary } else { p.text_primary }),
+                                            .color(p.text_primary),
                                     )
                                     .sense(Sense::click()),
                                 );
@@ -1207,7 +1226,6 @@ impl App {
                                 });
                             });
 
-                            // Middle row: port summary, RX bytes, live activity text
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("{} · RX {}", s.cfg.baud, format_bytes_short(s.session.rx_bytes)))
@@ -1217,7 +1235,7 @@ impl App {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let pct = (level * 100.0).round() as u32;
                                     let age_label = match elapsed {
-                                        Some(e) if e <= 1.0 => format!("100%"),
+                                        Some(e) if e <= 1.0 => "100%".to_string(),
                                         Some(e) if e < 30.0 => format!("{pct}% · {:.0}s", e),
                                         Some(_) => "0%".into(),
                                         None => "—".into(),
@@ -1456,9 +1474,7 @@ impl App {
                     }
                 }
                 SidebarAction::Close(id) => {
-                    let port = self.default_next_port();
-                    let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
-                    self.ws.close_session(id, &port, &cfg);
+                    self.request_close_session(id);
                 }
                 SidebarAction::OpenPort(port) => {
                     // If a session already uses this port, focus it; otherwise open a new tab!
@@ -1502,8 +1518,8 @@ impl App {
 
                 let mut x = full.left();
                 let mut rects = Vec::with_capacity(n);
-                for i in 0..n {
-                    let w = usable_w * (self.ws.col_weights[i] / w_sum);
+                for &weight in self.ws.col_weights.iter().take(n) {
+                    let w = usable_w * (weight / w_sum);
                     rects.push(Rect::from_min_size(pos2(x, full.top()), vec2(w, full.height())));
                     x += w + DIVIDER;
                 }
@@ -1606,13 +1622,8 @@ impl App {
         }
     }
 
-    /// Renders a single pane: its Tab Bar, optional Search Strip, and Terminal/HEX ScrollView.
+    /// Renders a single pane: its Tab Bar, optional Search Strip, and Terminal/HEX viewport.
     fn render_pane(&mut self, parent_ui: &mut Ui, pane_idx: usize, rect: Rect, p: &Palette) {
-        let is_focused_pane = self.ws.active_pane == pane_idx;
-        let lang = self.settings.language;
-        let ctx = parent_ui.ctx().clone();
-        let now = Instant::now();
-
         let mut child_ui = parent_ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -1620,26 +1631,48 @@ impl App {
         );
         child_ui.set_clip_rect(rect);
 
-        // 1. Tab Bar (32px)
-        let tab_bar_h = 32.0;
-        let tab_bar_rect = Rect::from_min_size(rect.min, vec2(rect.width(), tab_bar_h));
+        let tab_bar_rect = Rect::from_min_size(rect.min, vec2(rect.width(), 32.0));
+        if self.render_pane_tab_bar(&mut child_ui, pane_idx, tab_bar_rect, p) {
+            return;
+        }
+
+        let Some(sid) = self.ws.panes.get(pane_idx).and_then(|pn| pn.active_session()) else {
+            return;
+        };
+
+        let mut content_top = tab_bar_rect.bottom();
+        if self.ws.session(sid).is_some_and(|s| s.search.open) {
+            let s_rect = Rect::from_min_size(pos2(rect.left(), content_top), vec2(rect.width(), 34.0));
+            child_ui.painter().rect_filled(s_rect, 0.0, p.subtle);
+            child_ui.painter().line_segment(
+                [pos2(s_rect.left(), s_rect.bottom()), pos2(s_rect.right(), s_rect.bottom())],
+                Stroke::new(1.0, p.border_subtle),
+            );
+            let mut s_ui = child_ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(s_rect.shrink2(vec2(8.0, 4.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            self.session_search_bar(&mut s_ui, sid);
+            content_top = s_rect.bottom();
+        }
+
+        let view_rect = Rect::from_min_max(pos2(rect.left(), content_top), rect.max);
+        self.render_pane_viewport(&mut child_ui, pane_idx, sid, view_rect, p);
+    }
+
+    /// Renders a pane's tab bar. Returns `true` if pane layout mutated and caller should stop rendering this pane.
+    fn render_pane_tab_bar(&mut self, child_ui: &mut Ui, pane_idx: usize, tab_bar_rect: Rect, p: &Palette) -> bool {
+        let is_focused_pane = self.ws.active_pane == pane_idx;
+        let lang = self.settings.language;
+        let now = Instant::now();
+
         child_ui.painter().rect_filled(tab_bar_rect, 0.0, p.surface);
         child_ui.painter().line_segment(
             [pos2(tab_bar_rect.left(), tab_bar_rect.bottom()), pos2(tab_bar_rect.right(), tab_bar_rect.bottom())],
             Stroke::new(1.0, p.border_subtle),
         );
 
-        enum TabAction {
-            Select(usize),
-            Close(u64),
-            NewTab,
-            SplitRight(u64),
-            MoveToPane(u64, usize),
-            ToggleConnect(u64),
-            Rename(u64),
-            PortSettings(u64),
-            Clear(u64),
-        }
         let mut tab_action: Option<TabAction> = None;
         let pane_tabs = self.ws.panes.get(pane_idx).map(|pn| pn.tabs.clone()).unwrap_or_default();
         let active_tab_idx = self.ws.panes.get(pane_idx).map_or(0, |pn| pn.active_tab);
@@ -1661,6 +1694,7 @@ impl App {
             let rx_level = sess.activity.level_at(now);
             let is_conn = sess.is_connected_or_connecting();
 
+            let mut close_rect = Rect::NOTHING;
             let tab_bg = if is_active_tab { p.canvas } else { Color32::TRANSPARENT };
             let tab_frame = egui::Frame::new()
                 .fill(tab_bg)
@@ -1687,22 +1721,21 @@ impl App {
                         if is_active_tab {
                             ui.label(RichText::new(format!("{baud}")).size(10.0).color(p.text_muted));
                         }
-                        if ui
+                        let close_btn = ui
                             .add(
-                                egui::Button::new(RichText::new("×").size(12.0).color(p.text_muted))
+                                egui::Button::new(RichText::new("×").size(13.0).color(p.text_muted))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE),
                             )
-                            .on_hover_text(tr(lang, "Tab schließen", "Close tab"))
-                            .clicked()
-                        {
+                            .on_hover_text(tr(lang, "Tab schließen", "Close tab"));
+                        close_rect = close_btn.rect;
+                        if close_btn.clicked() {
                             tab_action = Some(TabAction::Close(sid));
                         }
                     });
                 });
 
             let tr_rect = tab_frame.response.rect;
-            // Crisp ApiOTeam top accent stripe on active tab
             if is_active_tab {
                 let accent = if is_focused_pane { p.accent } else { p.border_strong };
                 tb_ui.painter().line_segment(
@@ -1710,7 +1743,6 @@ impl App {
                     Stroke::new(2.0, accent),
                 );
             }
-            // Subtle bottom RX activity line inside tab when receiving data!
             if rx_level > 0.02 {
                 let w = tr_rect.width() * rx_level;
                 tb_ui.painter().line_segment(
@@ -1719,7 +1751,10 @@ impl App {
                 );
             }
 
-            let tab_resp = tb_ui.interact(tr_rect, Id::unique(("pane_tab", pane_idx, sid)), Sense::click());
+            // Exclude the close button rect so clicks on "×" are never intercepted by the tab click area.
+            let body_max_x = (close_rect.left() - 2.0).max(tr_rect.left() + 1.0);
+            let body_rect = Rect::from_min_max(tr_rect.min, pos2(body_max_x, tr_rect.bottom()));
+            let tab_resp = tb_ui.interact(body_rect, Id::unique(("pane_tab", pane_idx, sid)), Sense::click());
             if tab_resp.clicked() && tab_action.is_none() {
                 tab_action = Some(TabAction::Select(ti));
             }
@@ -1767,7 +1802,6 @@ impl App {
             });
         }
 
-        // "+" button to add a new tab directly inside this pane
         if tb_ui
             .add(
                 egui::Button::new(RichText::new("+").strong().color(p.text_secondary))
@@ -1780,16 +1814,14 @@ impl App {
             tab_action = Some(TabAction::NewTab);
         }
 
-        // Right-aligned pane controls (Pane indicator + Split button)
         tb_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(active_sid) = self.ws.panes.get(pane_idx).and_then(|pn| pn.active_session()) {
-                if ui
+            if let Some(active_sid) = self.ws.panes.get(pane_idx).and_then(|pn| pn.active_session())
+                && ui
                     .small_button("◫")
                     .on_hover_text(tr(lang, "Diesen Tab nach rechts teilen", "Split this tab right"))
                     .clicked()
-                {
-                    tab_action = Some(TabAction::SplitRight(active_sid));
-                }
+            {
+                tab_action = Some(TabAction::SplitRight(active_sid));
             }
             if total_panes > 1 {
                 theme::pill(
@@ -1801,91 +1833,78 @@ impl App {
             }
         });
 
+        let ctx = child_ui.ctx().clone();
         if let Some(act) = tab_action {
-            match act {
-                TabAction::Select(ti) => {
-                    if let Some(pn) = self.ws.panes.get_mut(pane_idx) {
-                        pn.active_tab = ti;
-                        self.ws.active_pane = pane_idx;
-                        if let Some(sid) = pn.active_session()
-                            && let Some(s) = self.ws.session_mut(sid)
-                        {
-                            s.focus_terminal = true;
-                        }
+            return self.apply_tab_action(&ctx, pane_idx, act);
+        }
+        false
+    }
+
+    fn apply_tab_action(&mut self, ctx: &egui::Context, pane_idx: usize, act: TabAction) -> bool {
+        match act {
+            TabAction::Select(ti) => {
+                if let Some(pn) = self.ws.panes.get_mut(pane_idx) {
+                    pn.active_tab = ti;
+                    self.ws.active_pane = pane_idx;
+                    if let Some(sid) = pn.active_session()
+                        && let Some(s) = self.ws.session_mut(sid)
+                    {
+                        s.focus_terminal = true;
                     }
                 }
-                TabAction::Close(sid) => {
-                    let port = self.default_next_port();
-                    let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
-                    self.ws.close_session(sid, &port, &cfg);
-                    return;
-                }
-                TabAction::NewTab => {
-                    self.spawn_session_in_pane(pane_idx, None);
-                }
-                TabAction::SplitRight(sid) => {
-                    let port = self.default_next_port();
-                    let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
-                    self.ws.split_session_right(sid, &port, &cfg);
-                    return;
-                }
-                TabAction::MoveToPane(sid, target) => {
-                    self.ws.move_tab_to_pane(sid, target);
-                    return;
-                }
-                TabAction::ToggleConnect(sid) => {
-                    if let Some(s) = self.ws.session_mut(sid) {
-                        if s.is_connected_or_connecting() {
-                            s.disconnect();
-                        } else {
-                            s.connect(&ctx, &mut self.settings, &self.devices);
-                        }
+                false
+            }
+            TabAction::Close(sid) => {
+                self.request_close_session(sid);
+                true
+            }
+            TabAction::NewTab => {
+                self.spawn_session_in_pane(pane_idx, None);
+                false
+            }
+            TabAction::SplitRight(sid) => {
+                let port = self.default_next_port();
+                let cfg = Self::port_cfg_for(&self.settings, &self.devices, &port);
+                self.ws.split_session_right(sid, &port, &cfg);
+                true
+            }
+            TabAction::MoveToPane(sid, target) => {
+                self.ws.move_tab_to_pane(sid, target);
+                true
+            }
+            TabAction::ToggleConnect(sid) => {
+                if let Some(s) = self.ws.session_mut(sid) {
+                    if s.is_connected_or_connecting() {
+                        s.disconnect();
+                    } else {
+                        s.connect(ctx, &mut self.settings, &self.devices);
                     }
                 }
-                TabAction::Rename(sid) => {
-                    if let Some(s) = self.ws.session(sid) {
-                        self.modals.rename_session_id = Some(sid);
-                        self.modals.rename_buffer = s.custom_title.clone();
-                    }
+                false
+            }
+            TabAction::Rename(sid) => {
+                if let Some(s) = self.ws.session(sid) {
+                    self.modals.rename_session_id = Some(sid);
+                    self.modals.rename_buffer = s.custom_title.clone();
                 }
-                TabAction::PortSettings(sid) => {
-                    self.ws.focus_session(sid);
-                    self.modals.show_port_settings = true;
+                false
+            }
+            TabAction::PortSettings(sid) => {
+                self.ws.focus_session(sid);
+                self.modals.show_port_settings = true;
+                false
+            }
+            TabAction::Clear(sid) => {
+                if let Some(s) = self.ws.session_mut(sid) {
+                    s.clear_view();
                 }
-                TabAction::Clear(sid) => {
-                    if let Some(s) = self.ws.session_mut(sid) {
-                        s.clear_view();
-                    }
-                }
+                false
             }
         }
+    }
 
-        let Some(sid) = self.ws.panes.get(pane_idx).and_then(|pn| pn.active_session()) else {
-            return;
-        };
-
-        // 2. Optional per-session Search Strip
-        let mut content_top = tab_bar_rect.bottom();
-        let search_open = self.ws.session(sid).is_some_and(|s| s.search.open);
-        if search_open {
-            let search_h = 34.0;
-            let s_rect = Rect::from_min_size(pos2(rect.left(), content_top), vec2(rect.width(), search_h));
-            child_ui.painter().rect_filled(s_rect, 0.0, p.subtle);
-            child_ui.painter().line_segment(
-                [pos2(s_rect.left(), s_rect.bottom()), pos2(s_rect.right(), s_rect.bottom())],
-                Stroke::new(1.0, p.border_subtle),
-            );
-            let mut s_ui = child_ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(s_rect.shrink2(vec2(8.0, 4.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            self.session_search_bar(&mut s_ui, sid);
-            content_top = s_rect.bottom();
-        }
-
-        // 3. Terminal / HEX Viewport
-        let view_rect = Rect::from_min_max(pos2(rect.left(), content_top), rect.max);
+    fn render_pane_viewport(&mut self, child_ui: &mut Ui, pane_idx: usize, sid: u64, view_rect: Rect, p: &Palette) {
+        let is_focused_pane = self.ws.active_pane == pane_idx;
         child_ui.painter().rect_filled(view_rect, 0.0, p.canvas);
 
         let mut v_ui = child_ui.new_child(
@@ -2054,7 +2073,7 @@ impl App {
                         });
                     sess.send.append = Some(append);
                 }
-                send_now |= theme::accent_button(ui, p, tr(lang, "➤ Senden", "➤ Send"))
+                send_now |= theme::accent_button(ui, p, tr(lang, "📤 Senden", "📤 Send"))
                     .on_hover_text("Ctrl+Enter")
                     .clicked();
                 send_file = ui
@@ -2159,10 +2178,12 @@ impl App {
         };
 
         if add_as_macro && !macro_step_snapshot.data.is_empty() {
-            let mut m = MacroDef::default();
-            m.name = format!("{} {}", tr(lang, "Befehl", "Command"), self.settings.macros.len() + 1);
-            m.steps = vec![macro_step_snapshot];
-            self.settings.macros.push(m);
+            let name = format!("{} {}", tr(lang, "Befehl", "Command"), self.settings.macros.len() + 1);
+            self.settings.macros.push(MacroDef {
+                name,
+                steps: vec![macro_step_snapshot],
+                ..Default::default()
+            });
             self.modals.selected_macro_idx = self.settings.macros.len() - 1;
             self.modals.show_macros = true;
         }
@@ -2514,28 +2535,32 @@ impl App {
             &p,
         );
 
-        let (active_lbl, active_conn, active_mac) = self
+        let (active_lbl, active_port, active_conn, active_mac) = self
             .ws
             .active_session()
             .map(|s| {
                 (
                     s.display_title(),
+                    s.port.clone(),
                     s.is_connected_or_connecting(),
                     s.macro_runner
                         .as_ref()
                         .map(|r| (r.macro_def.name.clone(), r.progress_label())),
                 )
             })
-            .unwrap_or_else(|| ("—".into(), false, None));
-        let active_mac_ref = active_mac.as_ref().map(|(n, prog)| (n.as_str(), prog.clone()));
+            .unwrap_or_else(|| ("—".into(), String::new(), false, None));
+        let active_info = ActiveSessionInfo {
+            label: &active_lbl,
+            port: &active_port,
+            connected: active_conn,
+            running_macro: active_mac.as_ref().map(|(n, prog)| (n.as_str(), prog.clone())),
+        };
         if let Some(m_act) = modals::macro_window(
             &ctx,
             &mut self.modals,
             &mut self.settings,
             &self.recorder,
-            &active_lbl,
-            active_conn,
-            active_mac_ref,
+            &active_info,
             &p,
         ) {
             match m_act {
@@ -2555,7 +2580,40 @@ impl App {
             }
         }
 
-        modals::trigger_window(&ctx, &mut self.modals, &mut self.settings, &mut self.trigger_hits, &p);
+        let avail_ports = self.available_port_names();
+        if let Some(t_act) = modals::trigger_window(
+            &ctx,
+            &mut self.modals,
+            &mut self.settings,
+            &mut self.trigger_hits,
+            &avail_ports,
+            &active_info,
+            &p,
+        ) {
+            match t_act {
+                TriggerModalAction::TestRule(rule) => {
+                    if let Some(active_id) = self.ws.active_session_id()
+                        && let Some(encoding) = self.ws.session(active_id).map(|s| s.cfg.encoding)
+                    {
+                        match rule.response_bytes(encoding) {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                if self.ws.session_mut(active_id).is_some_and(|s| s.transmit(bytes)) {
+                                    *self.trigger_hits.entry(rule.id.clone()).or_insert(0) += 1;
+                                    if let Some(s) = self.ws.session_mut(active_id) {
+                                        s.session.event(
+                                            Local::now(),
+                                            format!("Trigger '{}' (Test) → {}", rule.name, rule.response_summary()),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => self.notice = format!("Trigger: {e}"),
+                        }
+                    }
+                }
+            }
+        }
 
         modals::settings_window(
             &ctx,
@@ -2566,11 +2624,13 @@ impl App {
             &mut self.notice,
         );
 
-        let active_port = self.ws.active_session().map(|s| s.port.clone()).unwrap_or_default();
         let active_dev = self.devices.iter().find(|d| d.port == active_port);
         modals::info_window(&ctx, &mut self.modals.show_info, &active_port, active_dev, self.settings.language);
         modals::help_window(&ctx, &mut self.modals.show_help, self.settings.language, &p);
         modals::rename_window(&ctx, &mut self.modals, &mut self.ws, self.settings.language, &p);
+        if let Some(confirmed_sid) = modals::confirm_close_window(&ctx, &mut self.modals, &self.ws, self.settings.language, &p) {
+            self.force_close_session(confirmed_sid);
+        }
     }
 }
 
@@ -2601,9 +2661,7 @@ impl App {
 mod tests {
     use super::*;
 
-    #[test]
-    fn headless_ui_renders_all_layouts_themes_and_modals() {
-        let ctx = egui::Context::default();
+    fn test_app() -> App {
         let settings = Settings::default();
         let cfg = PortSettings::default();
         let mut ws = Workspace::new("COM3".into(), cfg.clone());
@@ -2613,7 +2671,7 @@ mod tests {
         ws.sessions[0].session.push(Local::now(), Kind::Rx, b"PING\r\n", true);
         ws.sessions[0].search.open = true;
 
-        let mut app = App {
+        App {
             theme_applied_dark: None,
             settings,
             saved: String::new(),
@@ -2631,6 +2689,7 @@ mod tests {
                 show_info: true,
                 show_settings: true,
                 show_help: true,
+                confirm_close_session: Some(1),
                 ..ModalState::default()
             },
             notice: String::new(),
@@ -2640,7 +2699,14 @@ mod tests {
             title: String::new(),
             ports_section_open: true,
             macros_section_open: true,
-        };
+        }
+    }
+
+    #[test]
+    fn headless_ui_renders_all_layouts_themes_and_modals() {
+        let ctx = egui::Context::default();
+        let cfg = PortSettings::default();
+        let mut app = test_app();
 
         for (dark, lang, layout) in [
             (true, Language::De, SplitLayout::Columns2),
@@ -2659,5 +2725,17 @@ mod tests {
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty(), "expected painted UI shapes for {layout:?}");
         }
+    }
+
+    #[test]
+    fn closing_disconnected_tab_removes_immediately_without_prompt() {
+        let mut app = test_app();
+        app.modals.confirm_close_session = None;
+        assert_eq!(app.ws.sessions.len(), 2);
+
+        let second_id = app.ws.sessions[1].id;
+        app.request_close_session(second_id);
+        assert!(app.modals.confirm_close_session.is_none());
+        assert_eq!(app.ws.sessions.len(), 1);
     }
 }
